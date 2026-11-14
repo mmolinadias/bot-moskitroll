@@ -140,6 +140,18 @@ def definir_esperado(novos: dict[str, dict[str, float]]):
         ESPERADO.setdefault(rota, {}).update(valores)
 
 
+def ajustar_rota(pct: float, esperado: float) -> float:
+    """
+    Reescala a posição do jogador (0 a 1) pelo normal da rota: o normal vira 0,5, o melhor dos 10
+    continua 1 e o pior continua 0. Assim toda rota pode chegar a nota 10 (antes, subtrair o normal
+    e cortar em 1 deixava o atirador e o suporte com teto mais baixo que o topo e a selva).
+    """
+    esperado = min(max(esperado, 0.01), 0.99)
+    if pct >= esperado:
+        return 0.5 + 0.5 * (pct - esperado) / (1 - esperado)
+    return 0.5 * pct / esperado
+
+
 def percentis(ps: list[dict], minutos: float) -> dict[str, dict[str, float]]:
     """Para cada jogador e quesito: quantos dos outros 9 ficaram abaixo dele (0 a 1; empate vale meio)."""
     abates_time: dict[int, int] = {}
@@ -194,7 +206,7 @@ def calcular_notas(info: dict) -> dict[str, dict]:
         for q, peso in pesos.items():
             pct = pcts[p["puuid"]][q]
             if esperado:  # acima do normal da rota sobe, abaixo desce (0,5 = exatamente o normal)
-                pct = max(0.0, min(1.0, pct - esperado.get(q, 0.5) + 0.5))
+                pct = ajustar_rota(pct, esperado.get(q, 0.5))
             base += peso * pct
         nota = 2 + 7.5 * base + (0.5 if p.get("win") else 0)
         notas[p["puuid"]] = {"nota": round(max(0, min(10, nota)), 1), "mvp": False, "ace": False, "ntp": False}
