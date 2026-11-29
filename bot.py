@@ -19,6 +19,7 @@ import config
 from analise import (FILA_PARA_TIPO, FILAS_RANK, TIMES_PT, calcular_notas, calcular_odds,
                      compacto, kda, melhor_fila, nome_fila, numero, pontuacao_elo, texto_elo,
                      texto_pontuacao, texto_variacao, tier_curto, winrate)
+from conquistas import CONQUISTAS, Conquistas
 from dados import Dados
 from imagens import gerar_cartao_perfil
 from loja import (APELIDO_HORAS, CASTIGOS, CATEGORIAS, CONTAVEIS, DESAFIO_HORAS, ITENS, PREMIO_DESAFIO,
@@ -33,6 +34,7 @@ log = logging.getLogger("bot-lol")
 riot = RiotAPI()
 store = Dados(config.PASTA / "dados.json")
 loja = DadosLoja(store)
+conq = Conquistas(store)
 coleta = Coleta(riot, config.PASTA / "builds.json")
 
 CORES = {"ok": 0x2ECC71, "info": 0x3498DB, "aviso": 0xE67E22, "erro": 0xE74C3C, "ouro": 0xF1C40F}
@@ -54,7 +56,7 @@ class BotLoL(discord.Client):
     async def setup_hook(self):
         await riot.iniciar()
         await atualizar_puuids()
-        self.add_dynamic_items(BotaoAposta, BotaoDuelo)
+        self.add_dynamic_items(BotaoAposta, BotaoDuelo, EscolhaNtpSmurf)
         if config.GUILD_ID:
             guild = discord.Object(id=int(config.GUILD_ID))
             self.tree.copy_global_to(guild=guild)
@@ -68,6 +70,7 @@ class BotLoL(discord.Client):
         loop_semanal.start()
         loop_loja.start()
         loop_status.start()
+        loop_eventos.start()
         if config.COLETA_BUILDS:
             coleta.ao_patch_novo = anunciar_patch
             coleta.iniciar()
@@ -294,6 +297,9 @@ async def cmd_perfil(interaction: discord.Interaction, jogador: str | None = Non
         if dono:
             itens = loja.servidor(interaction.guild.id)["usuarios"].get(dono, {})
             dados_cartao.update({k: itens[k] for k in ("titulo", "cor", "fundo", "coroa") if itens.get(k)})
+            tem, _ = conq.lista(interaction.guild.id, dono)
+            dados_cartao["conquistas"] = {"total": len(CONQUISTAS), "tem": len(tem),
+                                          "ultimas": [CONQUISTAS[c][1] for c in tem[-3:]][::-1]}
     arquivo = await gerar_cartao_perfil(riot, dados_cartao)
     await interaction.followup.send(file=discord.File(arquivo, filename="perfil.png"))
 
@@ -526,10 +532,45 @@ class BotaoAposta(discord.ui.DynamicItem[discord.ui.Button],
         await interaction.response.send_modal(ModalAposta(self.g, self.jogo, self.time_id, saldo))
 
 
+async def autocompletar_vinculado(interaction: discord.Interaction, atual: str):
+    """Lista todo mundo do servidor que usou /vincular (menos quem está comprando)."""
+    atual = atual.strip().lower()
+    opcoes = []
+    for u, v in store.de("vinculos", interaction.guild.id).items():
+        if u == str(interaction.user.id):
+            continue
+        membro = interaction.guild.get_member(int(u))
+        rotulo = v.get("riot_id", u) + (f" ({membro.display_name})" if membro else "")
+        if not atual or atual in rotulo.lower():
+            opcoes.append(app_commands.Choice(name=rotulo[:100], value=u))
+    return sorted(opcoes, key=lambda c: c.name.lower())[:25]
+
+
+async def resolver_alvo(guild: discord.Guild, texto: str) -> discord.Member:
+    """Transforma o valor do campo alvo (id, menção ou Nome#TAG vinculado) no membro do servidor."""
+    texto = texto.strip().lstrip("<@!").rstrip(">")
+    if not texto.isdigit():
+        procura = texto.lower()
+        texto = next((u for u, v in store.de("vinculos", guild.id).items()
+                      if v.get("riot_id", "").lower() == procura
+                      or v.get("riot_id", "").lower().split("#")[0] == procura), "")
+    if not texto:
+        raise ErroLoja("Não achei esse amigo. Escolha um nome da lista do campo `alvo`.")
+    membro = guild.get_member(int(texto))
+    if membro is None:
+        try:
+            membro = await guild.fetch_member(int(texto))
+        except discord.HTTPException:
+            raise ErroLoja("Esse amigo não está mais no servidor.")
+    return membro
+
+
 @bot.tree.command(name="carteira", description="Mostra suas moedas (ou de outro membro)")
 @app_commands.guild_only()
-async def cmd_carteira(interaction: discord.Interaction, membro: discord.Member | None = None):
-    alvo = membro or interaction.user
+@app_commands.describe(membro="Amigo vinculado (vazio = você)")
+@app_commands.autocomplete(membro=autocompletar_vinculado)
+async def cmd_carteira(interaction: discord.Interaction, membro: str | None = None):
+    alvo = await resolver_alvo(interaction.guild, membro) if membro else interaction.user
     c = store.carteira(interaction.guild.id, alvo.id)
     abertas = sum(1 for p in store.de("partidas", interaction.guild.id).values() if str(alvo.id) in p["apostas"])
     store.salvar()
@@ -558,6 +599,31 @@ async def cmd_diario(interaction: discord.Interaction):
     store.salvar()
     await interaction.response.send_message(
         f"🎁 +**{config.BONUS_DIARIO}** moedas! Agora você tem **{numero(c['saldo'])}**.")
+
+
+@bot.tree.command(name="doar", description="Doa moedas para um amigo")
+@app_commands.guild_only()
+@app_commands.describe(amigo="Quem vai receber (amigos vinculados)", moedas="Quantas moedas doar",
+                       mensagem="Recado opcional")
+@app_commands.autocomplete(amigo=autocompletar_vinculado)
+async def cmd_doar(interaction: discord.Interaction, amigo: str,
+                   moedas: app_commands.Range[int, 1, 1_000_000_000], mensagem: str | None = None):
+    g = str(interaction.guild.id)
+    alvo = await resolver_alvo(interaction.guild, amigo)
+    if alvo.bot or alvo.id == interaction.user.id:
+        raise RiotErro("Escolha um amigo (não vale você mesmo nem bots).")
+    minha = store.carteira(g, interaction.user.id)
+    if minha["saldo"] < moedas:
+        raise RiotErro(f"Você tem só **{numero(minha['saldo'])}** moedas.")
+    minha["saldo"] -= moedas
+    dele = store.carteira(g, alvo.id)
+    dele["saldo"] += moedas
+    store.salvar()
+    texto = (f"🎁 {nome(g, interaction.user.id)} doou **{numero(moedas)}** moedas para {nome(g, alvo.id)}!\n"
+             f"Saldo de {nome(g, alvo.id)}: **{numero(dele['saldo'])}** · seu saldo: **{numero(minha['saldo'])}**")
+    if mensagem:
+        texto += f"\n💬 {escape_markdown(' '.join(mensagem.split())[:200])}"
+    await interaction.response.send_message(texto, allowed_mentions=SEM_MENCAO)
 
 
 @bot.tree.command(name="top-moedas", description="Quem tem mais moedas no servidor")
@@ -692,7 +758,7 @@ async def postar_resumo(g: str, canal, partida_salva: dict, partida: dict, depoi
 
     minutos = max(info.get("gameDuration", 60), 60) / 60
     resultados = []
-    sequencias, duelos = [], []
+    sequencias, duelos, novas_conquistas = [], [], []
     embed = discord.Embed(title=f"🏁 Fim de partida — {nome_fila(fila)}",
                           description=f"Duração: {int(minutos)}min", color=CORES["info"])
     for u, j in partida_salva["jogadores"].items():
@@ -709,8 +775,10 @@ async def postar_resumo(g: str, canal, partida_salva: dict, partida: dict, depoi
             res = "✅ Vitória" if eu.get("win") else "❌ Derrota"
         resultados.append(eu.get("win"))
         nota = notas.get(eu["puuid"], {})
+        if fila != 440:  # MVP (selo, bônus e contador) só vale na Ranqueada Flex
+            nota = {**nota, "mvp": False}
         selo = " 🏆 **MVP**" if nota.get("mvp") else (" 🎖️ **ACE**" if nota.get("ace") else "")
-        if nota.get("ntp"):
+        if nota.get("ntp") and fila == 440:
             selo += " 🤡 **NTP**"
         cs = eu.get("totalMinionsKilled", 0) + eu.get("neutralMinionsKilled", 0)
         dano = eu.get("totalDamageDealtToChampions", 0)
@@ -748,6 +816,8 @@ async def postar_resumo(g: str, canal, partida_salva: dict, partida: dict, depoi
             "k": k, "d": d, "a": a, "nota": nota.get("nota", 0), "mvp": bool(nota.get("mvp")), "ntp": bool(nota.get("ntp")),
             "pdl": pdl, "fila": fila, "remake": remake, "penta": bool(eu.get("pentaKills")),
             "jogo": info.get("gameId"), "time": eu.get("teamId")})
+        for txt in conq.registrar(g, u, store.historico(g)[-1]):
+            novas_conquistas.append(f"{nome(g, u)}: {txt}")
         if not remake:
             aviso = aviso_sequencia(g, u)
             if aviso:
@@ -764,6 +834,8 @@ async def postar_resumo(g: str, canal, partida_salva: dict, partida: dict, depoi
         embed.add_field(name="⚔️ Duelos", value="\n".join(duelos)[:1024], inline=False)
     if sequencias:
         embed.add_field(name="📊 Sequências", value="\n".join(sequencias)[:1024], inline=False)
+    if novas_conquistas:
+        embed.add_field(name="🏅 Conquista desbloqueada!", value="\n".join(novas_conquistas)[:1024], inline=False)
     primeiro = next(iter(partida_salva["jogadores"].values()))
     if riot.url_campeao(primeiro["campeao"]):
         embed.set_thumbnail(url=riot.url_campeao(primeiro["campeao"]))
@@ -771,6 +843,119 @@ async def postar_resumo(g: str, canal, partida_salva: dict, partida: dict, depoi
         await canal.send(embed=embed, allowed_mentions=SEM_MENCAO)
     except discord.HTTPException as e:
         log.warning("Não consegui postar resumo: %s", e)
+    if fila == 440 and not remake:
+        await perguntar_ntp_smurf(g, canal, info, notas, partida_salva)
+
+
+# MVP ou NTP numa smurf (conta não vinculada) do time de alguém vinculado: o pessoal vota em 1 min de quem é a main
+VOTACAO_NTP_S = 60
+
+
+def texto_ntp_smurf(g: str, s: dict) -> str:
+    sigla = "MVP" if s.get("tipo") == "mvp" else "NTP"
+    base = (f"{'🏆' if sigla == 'MVP' else '🤡'} O **{sigla}** foi da smurf **{escape_markdown(s['riot_id'])}** "
+            f"({s['campeao']} {s['kda']}, nota {s['nota']}).")
+    contagem = Counter(s.get("votos", {}).values())
+    placar = " · ".join(f"{nome(g, u)} ({n})" for u, n in contagem.most_common()) or "nenhum voto ainda"
+    if s.get("encerrado"):
+        if s.get("dono"):
+            extra = "".join(f"\n🏅 {nome(g, s['dono'])}: {t}" for t in s.get("conquistas", []))
+            if sigla == "MVP":
+                extra = f"\n🪙 +100 moedas para {nome(g, s['dono'])}" + extra
+            return f"{base}\n🗳️ A maioria decidiu: o {sigla} foi para {nome(g, s['dono'])}. Votos: {placar}{extra}"
+        return f"{base}\n🗳️ Ninguém votou, o {sigla} não foi para ninguém."
+    return (f"{base}\nDe quem é essa main? **Votem na lista** — a maioria decide. "
+            f"Acaba <t:{int(s['fim'])}:R>.\nVotos: {placar}")
+
+
+async def perguntar_ntp_smurf(g: str, canal, info: dict, notas: dict, partida_salva: dict):
+    for tipo in ("mvp", "ntp"):
+        await perguntar_smurf(g, canal, info, notas, partida_salva, tipo)
+
+
+async def perguntar_smurf(g: str, canal, info: dict, notas: dict, partida_salva: dict, tipo: str):
+    ps = info["participants"]
+    pior = next((p for p in ps if notas.get(p["puuid"], {}).get(tipo)), None)
+    vinculados = {j["puuid"] for j in partida_salva["jogadores"].values()}
+    times = {p["teamId"] for p in ps if p["puuid"] in vinculados}
+    if not pior or pior["puuid"] in vinculados or pior["teamId"] not in times:
+        return  # foi de alguém vinculado ou do time inimigo
+    if any(v.get("puuid") == pior["puuid"] for v in store.de("vinculos", g).values()):
+        return
+    jogo = str(info.get("gameId")) + ("m" if tipo == "mvp" else "")
+    no_jogo = set(partida_salva["jogadores"])
+    candidatos = [u for u in store.de("vinculos", g) if u not in no_jogo]
+    if not candidatos:
+        return
+    k, d, a = pior["kills"], pior["deaths"], pior["assists"]
+    s = {"riot_id": f"{pior.get('riotIdGameName') or '?'}#{pior.get('riotIdTagline') or '?'}",
+         "campeao": riot.nome_por_id_interno(pior["championName"]), "kda": f"{k}/{d}/{a}",
+         "nota": notas[pior["puuid"]]["nota"], "ts": time.time(), "fim": time.time() + VOTACAO_NTP_S,
+         "votos": {}, "dono": None, "encerrado": False, "canal": canal.id, "msg": None, "tipo": tipo}
+    store.de("ntp_smurf", g)[jogo] = s
+    view = discord.ui.View(timeout=None)
+    view.add_item(EscolhaNtpSmurf(g, jogo, candidatos))
+    try:
+        msg = await canal.send(texto_ntp_smurf(g, s), view=view, allowed_mentions=SEM_MENCAO)
+        s["msg"] = msg.id
+    except discord.HTTPException as e:
+        log.warning("Não consegui perguntar o %s da smurf: %s", tipo, e)
+        s["encerrado"] = True
+    store.salvar()
+
+
+async def encerrar_votacoes_ntp(agora: float):
+    for g, pend in store.d["ntp_smurf"].items():
+        for jogo, s in pend.items():
+            if s.get("encerrado", True) or s.get("fim", 0) > agora:
+                continue
+            contagem = Counter(s.get("votos", {}).values())
+            if contagem:
+                maior = max(contagem.values())
+                s["dono"] = random.choice([u for u, n in contagem.items() if n == maior])  # empate: sorteio
+                if s.get("tipo") == "mvp":
+                    store.carteira(g, s["dono"])["saldo"] += 100  # mesmo bônus do MVP no pós-jogo
+                s["conquistas"] = conq.extra(g, s["dono"], s.get("tipo", "ntp"), time.time())
+            s["encerrado"] = True
+            store.salvar()
+            canal = bot.get_channel(s.get("canal") or 0)
+            if canal and s.get("msg"):
+                try:
+                    msg = await canal.fetch_message(s["msg"])
+                    await msg.edit(content=texto_ntp_smurf(g, s), view=None, allowed_mentions=SEM_MENCAO)
+                except discord.HTTPException as e:
+                    log.warning("Não consegui fechar a votação do NTP: %s", e)
+
+
+class EscolhaNtpSmurf(discord.ui.DynamicItem[discord.ui.Select],
+                      template=r"ntpsmurf:(?P<g>\d+):(?P<jogo>\d+m?)"):
+    def __init__(self, g, jogo, candidatos: list[str] | None = None):
+        vinc = store.de("vinculos", g)
+        opcoes = [discord.SelectOption(label=vinc[u].get("riot_id", u)[:100], value=u)
+                  for u in sorted(candidatos or [], key=lambda u: vinc[u].get("riot_id", u).lower())][:25]
+        super().__init__(discord.ui.Select(
+            placeholder="Vote: quem estava na smurf?", custom_id=f"ntpsmurf:{g}:{jogo}",
+            options=opcoes or [discord.SelectOption(label="-", value="0")]))
+        self.g, self.jogo = str(g), str(jogo)
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["g"], match["jogo"])
+
+    async def callback(self, interaction: discord.Interaction):
+        s = store.de("ntp_smurf", self.g).get(self.jogo)
+        if not s or s.get("encerrado", True) or time.time() > s.get("fim", 0):
+            await interaction.response.send_message("❌ Essa votação já acabou.", ephemeral=True)
+            return
+        voto = (interaction.data.get("values") or ["0"])[0]
+        if voto not in store.de("vinculos", self.g):
+            await interaction.response.send_message("❌ Escolha alguém da lista.", ephemeral=True)
+            return
+        s["votos"][str(interaction.user.id)] = voto
+        store.salvar()
+        await interaction.response.edit_message(content=texto_ntp_smurf(self.g, s), allowed_mentions=SEM_MENCAO)
+        await interaction.followup.send(f"🗳️ Seu voto: {nome(self.g, voto)} (dá para trocar até acabar).",
+                                        ephemeral=True, allowed_mentions=SEM_MENCAO)
 
 
 # Fim da partida → resumo. Roda a cada 30 s (loop_resultados), separado da checagem de partidas novas.
@@ -969,15 +1154,28 @@ def montar_semana(g: str, dias: int = 7):
     vitorioso = max(por, key=lambda u: (sum(e["vitoria"] for e in por[u]), wr(u)))
     linhas.append(f"✅ **Mais vitórias:** {nome(g, vitorioso)} — {sum(e['vitoria'] for e in por[vitorioso])} "
                   f"({wr(vitorioso):.0f}% WR)")
-    pdl = {u: sum(e["pdl"] for e in es if e.get("pdl") is not None) for u, es in por.items()
-           if any(e.get("pdl") is not None for e in es)}
-    if pdl:
+    # PDL separado por fila (Solo/Duo e Flex); só entra quem jogou pelo menos 5 ranqueadas naquela fila
+    for fila_pdl, nome_fila_pdl in ((420, "Solo/Duo"), (440, "Flex")):
+        jogos_fila = {u: [e for e in es if e.get("fila") == fila_pdl and e.get("pdl") is not None]
+                      for u, es in por.items()}
+        jogos_fila = {u: es for u, es in jogos_fila.items() if len(es) >= 5}
+        if not jogos_fila:
+            continue
+        pdl = {u: sum(e["pdl"] for e in es) for u, es in jogos_fila.items()}
+
+        def placar(u):
+            es = jogos_fila[u]
+            v = sum(e["vitoria"] for e in es)
+            return f"{v}V {len(es) - v}D em {plural(len(es), 'partida')}"
+
         subiu = max(pdl, key=pdl.get)
         if pdl[subiu] > 0:
-            linhas.append(f"📈 **Mais PDL ganho:** {nome(g, subiu)} — +{pdl[subiu]} PDL")
+            linhas.append(f"📈 **Mais PDL ganho ({nome_fila_pdl}):** {nome(g, subiu)} — +{pdl[subiu]} PDL "
+                          f"({placar(subiu)})")
         caiu = min(pdl, key=pdl.get)
         if pdl[caiu] < 0:
-            linhas.append(f"📉 **Mais PDL perdido:** {nome(g, caiu)} — {pdl[caiu]} PDL")
+            linhas.append(f"📉 **Mais PDL perdido ({nome_fila_pdl}):** {nome(g, caiu)} — {pdl[caiu]} PDL "
+                          f"({placar(caiu)})")
     morreu = max(por, key=lambda u: sum(e["d"] for e in por[u]))
     linhas.append(f"💀 **Quem mais morreu:** {nome(g, morreu)} — {sum(e['d'] for e in por[morreu])} mortes "
                   f"({media(morreu, 'd'):.1f} por jogo)")
@@ -1011,20 +1209,47 @@ async def cmd_semana(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, allowed_mentions=SEM_MENCAO)
 
 
-@bot.tree.command(name="mvp", description="Quantas vezes cada um foi MVP e NTP nos últimos 7 dias")
+@bot.tree.command(name="conquistas", description="Conquistas desbloqueadas (suas ou de um amigo)")
+@app_commands.guild_only()
+@app_commands.describe(amigo="Amigo vinculado (vazio = você)")
+@app_commands.autocomplete(amigo=autocompletar_vinculado)
+async def cmd_conquistas(interaction: discord.Interaction, amigo: str | None = None):
+    g = str(interaction.guild.id)
+    alvo = await resolver_alvo(interaction.guild, amigo) if amigo else interaction.user
+    tem, falta = conq.lista(g, alvo.id)
+    c = conq.jogador(g, alvo.id)
+    embed = discord.Embed(title=f"🏅 Conquistas — {len(tem)}/{len(CONQUISTAS)}", color=CORES["ouro"],
+                          description=f"De {nome(g, alvo.id)}")
+    if tem:
+        embed.add_field(name="✅ Desbloqueadas", inline=False, value="\n".join(
+            f"{conq.texto(cid)} · <t:{int(c['tem'][cid])}:d>" for cid in tem)[:1024])
+    if falta:
+        embed.add_field(name="🔒 Faltam", inline=False, value="\n".join(conq.texto(cid) for cid in falta)[:1024])
+    embed.set_footer(text=f"{c['jogos']} partidas · {c['vitorias']} vitórias · {len(c['campeoes'])} campeões · "
+                          f"{c['mvps']} MVP · {c['ntps']} NTP")
+    await interaction.response.send_message(embed=embed, allowed_mentions=SEM_MENCAO)
+
+
+@bot.tree.command(name="mvp", description="Quantas vezes cada um foi MVP e NTP na Flex nos últimos 7 dias")
 @app_commands.guild_only()
 async def cmd_mvp(interaction: discord.Interaction):
     g = str(interaction.guild.id)
     limite = time.time() - 7 * 86400
-    hist = [e for e in store.historico(g) if e["ts"] >= limite and not e.get("remake")]
+    hist = [e for e in store.historico(g)
+            if e["ts"] >= limite and not e.get("remake") and e.get("fila") == 440]  # só Ranqueada Flex
     mvps, ntps, jogos = defaultdict(int), defaultdict(int), defaultdict(int)
     for e in hist:
         jogos[e["user"]] += 1
         mvps[e["user"]] += 1 if e.get("mvp") else 0
         ntps[e["user"]] += 1 if e.get("ntp") else 0
-    if not hist:
+    smurfs = {j: x for j, x in store.de("ntp_smurf", g).items() if x.get("dono") and x["ts"] >= limite}
+    for dono, jogo in {(x["dono"], j.rstrip("m")) for j, x in smurfs.items()}:  # partida jogada na smurf
+        jogos[dono] += 1
+    for x in smurfs.values():  # MVP/NTP feito numa smurf e atribuído à main
+        (mvps if x.get("tipo") == "mvp" else ntps)[x["dono"]] += 1
+    if not hist and not smurfs:
         await interaction.response.send_message(
-            "Ainda não tenho partidas registradas nesta semana. As partidas são registradas quando "
+            "Ainda não tenho partidas de Flex registradas nesta semana. As partidas são registradas quando "
             "os alertas estão ligados (`/config-alertas`).", ephemeral=True)
         return
     medalhas = ["🥇", "🥈", "🥉"]
@@ -1037,10 +1262,10 @@ async def cmd_mvp(interaction: discord.Interaction):
                          f"**{contagem[u]}x** em {plural(jogos[u], 'partida')}"
                          for i, u in enumerate(lista[:10]))
 
-    embed = discord.Embed(title="🏆 MVP e 🤡 NTP da semana", color=CORES["ouro"])
+    embed = discord.Embed(title="🏆 MVP e 🤡 NTP da semana (Flex)", color=CORES["ouro"])
     embed.add_field(name="🏆 MVP (melhor nota do time que venceu)", value=tabela(mvps)[:1024], inline=False)
     embed.add_field(name="🤡 NTP (pior nota da partida)", value=tabela(ntps)[:1024], inline=False)
-    embed.set_footer(text=f"Últimos 7 dias · {plural(len(hist), 'partida')} registradas")
+    embed.set_footer(text=f"Ranqueada Flex · últimos 7 dias · {plural(len(hist), 'partida')} · MVP/NTP em smurf conta para a main votada")
     await interaction.response.send_message(embed=embed, allowed_mentions=SEM_MENCAO)
 
 
@@ -1365,22 +1590,23 @@ async def _executar_compra(interaction: discord.Interaction, i: str, alvo: disco
 @bot.tree.command(name="comprar", description="Compra um item da loja com suas moedas")
 @app_commands.guild_only()
 @app_commands.describe(item="O que comprar (veja os detalhes em /loja)",
-                       alvo="O amigo (desafio, apelido e castigos)",
+                       alvo="O amigo vinculado (desafio, apelido e castigos)",
                        texto="Texto do título, emoji, anúncio ou apelido",
                        campeao="Campeão do fundo do perfil", cor="Cor do cartão ou do cargo",
                        minutos="Duração do castigo, mute ou ensurdecer (padrão: 1)",
                        quantidade="Quantos (seguro, odd turbinada, escudo e rifa)")
-@app_commands.autocomplete(campeao=autocompletar_campeao)
+@app_commands.autocomplete(campeao=autocompletar_campeao, alvo=autocompletar_vinculado)
 @app_commands.choices(
     item=[app_commands.Choice(name=f"{it['emoji']} {it['nome']} — {texto_preco(i)}"[:100], value=i)
           for i, it in ITENS.items()],
     cor=[app_commands.Choice(name=nome, value=c) for c, (nome, _) in CORES_LOJA.items()],
     minutos=[app_commands.Choice(name=plural(m, "minuto"), value=m) for m in (1, 5, 10)])
 async def cmd_comprar(interaction: discord.Interaction, item: app_commands.Choice[str],
-                      alvo: discord.Member | None = None, texto: str | None = None, campeao: str | None = None,
+                      alvo: str | None = None, texto: str | None = None, campeao: str | None = None,
                       cor: app_commands.Choice[str] | None = None, minutos: app_commands.Choice[int] | None = None,
                       quantidade: app_commands.Range[int, 1, 50] = 1):
     g, i = str(interaction.guild.id), item.value
+    alvo = await resolver_alvo(interaction.guild, alvo) if alvo else None
     mins = minutos.value if minutos else 1
     qtd = quantidade if i in CONTAVEIS else 1
     custo = preco(i, mins, qtd)
@@ -1498,6 +1724,85 @@ async def loop_loja():
         store.salvar()
 
 
+# ================================================================ eventos de sorteio
+@bot.tree.command(name="evento", description="Cria um sorteio de moedas: quem der /sorteio no prazo concorre")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.describe(moedas="Total de moedas que vão ser sorteadas",
+                       minutos="Quanto tempo o pessoal tem para dar /sorteio")
+async def cmd_evento(interaction: discord.Interaction, moedas: app_commands.Range[int, 1, 100_000_000],
+                     minutos: app_commands.Range[int, 1, 10_080]):
+    g = str(interaction.guild.id)
+    if store.d["eventos"].get(g):
+        ev = store.d["eventos"][g]
+        raise RiotErro(f"Já tem um evento valendo até <t:{int(ev['fim'])}:t>. Espere ele acabar.")
+    fim = time.time() + minutos * 60
+    store.d["eventos"][g] = {"moedas": moedas, "fim": fim, "canal": interaction.channel_id,
+                             "criador": str(interaction.user.id), "participantes": []}
+    store.salvar()
+    embed = discord.Embed(
+        title="🎉 Evento de sorteio!", color=CORES["ouro"],
+        description=(f"Estão em jogo **{numero(moedas)}** moedas!\n"
+                     f"Digite **`/sorteio`** para participar. Acaba <t:{int(fim)}:R> (<t:{int(fim)}:t>).\n"
+                     f"Um sortudo leva tudo."))
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="sorteio", description="Entra no evento de sorteio de moedas que está valendo")
+@app_commands.guild_only()
+async def cmd_sorteio(interaction: discord.Interaction):
+    g, u = str(interaction.guild.id), str(interaction.user.id)
+    ev = store.d["eventos"].get(g)
+    if not ev or ev["fim"] <= time.time():
+        raise RiotErro("Não tem nenhum evento de sorteio valendo agora.")
+    if u in ev["participantes"]:
+        raise RiotErro(f"Você já está no sorteio! Resultado <t:{int(ev['fim'])}:R>.")
+    ev["participantes"].append(u)
+    store.salvar()
+    await interaction.response.send_message(
+        f"🎟️ {nome(g, u)} entrou no sorteio de **{numero(ev['moedas'])}** moedas! "
+        f"({plural(len(ev['participantes']), 'participante')} · acaba <t:{int(ev['fim'])}:R>)",
+        allowed_mentions=SEM_MENCAO)
+
+
+@tasks.loop(seconds=5)
+async def loop_eventos():
+    agora = time.time()
+    await encerrar_votacoes_ntp(agora)
+    for g, pend in store.d["ntp_smurf"].items():  # NTP de smurf com mais de 8 dias já não conta no /mvp
+        for jogo in [j for j, x in pend.items() if agora - x["ts"] > 8 * 86400]:
+            del pend[jogo]
+    for g, ev in list(store.d["eventos"].items()):
+        if not ev or ev["fim"] > agora:
+            continue
+        del store.d["eventos"][g]
+        canal = bot.get_channel(ev["canal"])
+        if ev["participantes"]:
+            ganhador = random.choice(ev["participantes"])
+            store.carteira(g, ganhador)["saldo"] += ev["moedas"]
+            embed = discord.Embed(
+                title="🎉 Resultado do sorteio!", color=CORES["ok"],
+                description=(f"{nome(g, ganhador)} ganhou **{numero(ev['moedas'])}** moedas! 🤑\n"
+                             f"Concorreram {plural(len(ev['participantes']), 'pessoa')}."))
+            conteudo, mencao = f"<@{ganhador}>", discord.AllowedMentions(users=[discord.Object(int(ganhador))])
+        else:
+            embed = discord.Embed(title="🎉 Sorteio encerrado", color=CORES["info"],
+                                  description=f"Ninguém participou. As {numero(ev['moedas'])} moedas não saíram.")
+            conteudo, mencao = None, SEM_MENCAO
+        store.salvar()
+        if canal:
+            try:
+                await canal.send(content=conteudo, embed=embed, allowed_mentions=mencao)
+            except discord.HTTPException as e:
+                log.warning("Não consegui postar o resultado do sorteio: %s", e)
+
+
+@loop_eventos.before_loop
+async def _antes_eventos():
+    await bot.wait_until_ready()
+
+
 @loop_loja.before_loop
 async def _antes_loja():
     await bot.wait_until_ready()
@@ -1519,12 +1824,32 @@ async def on_voice_state_update(membro: discord.Member, antes: discord.VoiceStat
 
 
 # ================================================================ sequências (tilt / on fire)
+DERROTAS_SEGUIDAS = {
+    1: "😐 {quem} perdeu uma. Acontece, bola pra frente.",
+    2: "😕 {quem} perdeu **2 seguidas**. Ainda dá pra chamar de azar.",
+    3: "😬 {quem} perdeu **3 seguidas**. O time tá estranho ou é impressão?",
+    4: "🥤 {quem} perdeu **4 seguidas**. Hora de um copo d'água.",
+    5: "🧘 {quem} perdeu **5 seguidas**. Respira fundo e conta até dez.",
+    6: "🥶 {quem} perdeu **6 seguidas**. Talvez seja melhor dar uma pausa...",
+    7: "🌧️ {quem} perdeu **7 seguidas**. Tem uma nuvem preta em cima dessa conta.",
+    8: "💀 {quem} perdeu **8 seguidas**. Desinstala?",
+    9: "📉 {quem} perdeu **9 seguidas**. O gráfico do PDL virou tobogã.",
+    10: "🪦 {quem} perdeu **10 seguidas**. F no chat.",
+    11: "🧂 {quem} perdeu **11 seguidas**. O sal já tá vazando pelo microfone.",
+    12: "🚑 {quem} perdeu **12 seguidas**. Chamaram o SAMU do elo.",
+    13: "🃏 {quem} perdeu **13 seguidas**. Número do azar, faz sentido.",
+    14: "🛌 {quem} perdeu **14 seguidas**. A cama tá te chamando faz tempo.",
+    15: "🕳️ {quem} perdeu **15 seguidas**. Achou o fundo do poço e começou a cavar.",
+    16: "🧱 {quem} perdeu **16 seguidas**. Isso já é construção de muro de derrotas.",
+    17: "🐢 {quem} perdeu **17 seguidas**. A Riot vai mandar uma carta de condolências.",
+    18: "📺 {quem} perdeu **18 seguidas**. Vira streamer: o conteúdo já está pronto.",
+    19: "🌋 {quem} perdeu **19 seguidas**. Mais um e a gente faz uma estátua.",
+    20: "🗿 {quem} perdeu **20 seguidas**. Estátua erguida. Lenda viva (do jeito errado).",
+}
 AVISOS_SEQUENCIA = {
     True: {5: "🔥 {quem} ganhou **{n} seguidas**! Está on fire.", 7: "🔥🔥 {quem} ganhou **{n} seguidas**! Alguém para essa pessoa.",
            10: "☄️ {quem} ganhou **{n} seguidas**! Isso é smurf?", 15: "👑 {quem} ganhou **{n} seguidas**!!!"},
-    False: {4: "😬 {quem} perdeu **{n} seguidas**. Hora de um copo d'água?",
-            6: "🥶 {quem} perdeu **{n} seguidas**. Talvez seja melhor dar uma pausa...",
-            8: "💀 {quem} perdeu **{n} seguidas**. Desinstala?", 10: "🪦 {quem} perdeu **{n} seguidas**. F."},
+    False: DERROTAS_SEGUIDAS,
 }
 
 
@@ -1540,6 +1865,8 @@ def aviso_sequencia(g: str, u: str) -> str | None:
             break
         n += 1
     modelo = AVISOS_SEQUENCIA[bool(ultimo)].get(n)
+    if not ultimo and n > 20:
+        modelo = "♾️ {quem} perdeu **{n} seguidas**. Já passou de qualquer frase que a gente tinha preparado."
     return modelo.format(quem=nome(g, u), n=n) if modelo else None
 
 
@@ -1633,9 +1960,11 @@ class BotaoDuelo(discord.ui.DynamicItem[discord.ui.Button],
 
 @bot.tree.command(name="duelo", description="Desafia um amigo: quem tirar a maior nota na próxima partida leva as moedas")
 @app_commands.guild_only()
-@app_commands.describe(amigo="Quem você quer desafiar", moedas="Quanto cada um aposta")
-async def cmd_duelo(interaction: discord.Interaction, amigo: discord.Member,
+@app_commands.describe(amigo="Quem você quer desafiar (amigos vinculados)", moedas="Quanto cada um aposta")
+@app_commands.autocomplete(amigo=autocompletar_vinculado)
+async def cmd_duelo(interaction: discord.Interaction, amigo: str,
                     moedas: app_commands.Range[int, 50, 1_000_000]):
+    amigo = await resolver_alvo(interaction.guild, amigo)
     g, eu, ele = str(interaction.guild.id), str(interaction.user.id), str(amigo.id)
     if amigo.bot or ele == eu:
         raise RiotErro("Escolha um amigo (não vale você mesmo nem bots).")
@@ -1966,13 +2295,15 @@ async def cmd_ajuda(interaction: discord.Interaction):
         "`/vincular Nome#TAG` — liga sua conta\n"
         "`/ranking` — ranking de elo (Solo/Duo e Flex)\n"
         "`/semana` — resumo dos últimos 7 dias\n"
-        "`/mvp` — quantas vezes cada um foi MVP e NTP na semana\n"
+        "`/conquistas` — suas conquistas (também aparecem no `/perfil`)\n"
+        "`/mvp` — quantas vezes cada um foi MVP e NTP na Flex da semana\n"
         "`/duplas` — quem ganha mais jogando junto\n"
         "`/config-alertas #canal` — avisos, resumos e apostas (admin)"))
     embed.add_field(name="💰 Apostas (moedas fictícias)", inline=False, value=(
         "Aposte pelos botões quando alguém entrar em partida.\n"
         "`/duelo @amigo` — maior nota na próxima partida leva as moedas\n"
-        "`/carteira` · `/diario` · `/top-moedas`"))
+        "`/carteira` · `/diario` · `/doar` · `/top-moedas`\n"
+        "`/sorteio` — entra no evento de sorteio · `/evento` — cria um sorteio (admin)"))
     embed.add_field(name="🛒 Loja", inline=False, value=(
         "`/loja` — itens à venda · `/comprar` — compra um item\n"
         "`/bloquear-apelido` — não deixa mudarem seu apelido · `/config-loja` — liga/desliga castigos (admin)"))
