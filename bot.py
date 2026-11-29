@@ -847,34 +847,42 @@ async def postar_resumo(g: str, canal, partida_salva: dict, partida: dict, depoi
         await perguntar_ntp_smurf(g, canal, info, notas, partida_salva)
 
 
-# NTP numa smurf (conta não vinculada) do time de alguém vinculado: o pessoal vota em 1 min de quem é a main
+# MVP ou NTP numa smurf (conta não vinculada) do time de alguém vinculado: o pessoal vota em 1 min de quem é a main
 VOTACAO_NTP_S = 60
 
 
 def texto_ntp_smurf(g: str, s: dict) -> str:
-    base = (f"🤡 O **NTP** foi da smurf **{escape_markdown(s['riot_id'])}** "
+    sigla = "MVP" if s.get("tipo") == "mvp" else "NTP"
+    base = (f"{'🏆' if sigla == 'MVP' else '🤡'} O **{sigla}** foi da smurf **{escape_markdown(s['riot_id'])}** "
             f"({s['campeao']} {s['kda']}, nota {s['nota']}).")
     contagem = Counter(s.get("votos", {}).values())
     placar = " · ".join(f"{nome(g, u)} ({n})" for u, n in contagem.most_common()) or "nenhum voto ainda"
     if s.get("encerrado"):
         if s.get("dono"):
             extra = "".join(f"\n🏅 {nome(g, s['dono'])}: {t}" for t in s.get("conquistas", []))
-            return f"{base}\n🗳️ A maioria decidiu: o NTP foi para {nome(g, s['dono'])}. Votos: {placar}{extra}"
-        return f"{base}\n🗳️ Ninguém votou, o NTP não foi para ninguém."
+            if sigla == "MVP":
+                extra = f"\n🪙 +100 moedas para {nome(g, s['dono'])}" + extra
+            return f"{base}\n🗳️ A maioria decidiu: o {sigla} foi para {nome(g, s['dono'])}. Votos: {placar}{extra}"
+        return f"{base}\n🗳️ Ninguém votou, o {sigla} não foi para ninguém."
     return (f"{base}\nDe quem é essa main? **Votem na lista** — a maioria decide. "
             f"Acaba <t:{int(s['fim'])}:R>.\nVotos: {placar}")
 
 
 async def perguntar_ntp_smurf(g: str, canal, info: dict, notas: dict, partida_salva: dict):
+    for tipo in ("mvp", "ntp"):
+        await perguntar_smurf(g, canal, info, notas, partida_salva, tipo)
+
+
+async def perguntar_smurf(g: str, canal, info: dict, notas: dict, partida_salva: dict, tipo: str):
     ps = info["participants"]
-    pior = next((p for p in ps if notas.get(p["puuid"], {}).get("ntp")), None)
+    pior = next((p for p in ps if notas.get(p["puuid"], {}).get(tipo)), None)
     vinculados = {j["puuid"] for j in partida_salva["jogadores"].values()}
     times = {p["teamId"] for p in ps if p["puuid"] in vinculados}
     if not pior or pior["puuid"] in vinculados or pior["teamId"] not in times:
-        return  # NTP foi de alguém vinculado ou do time inimigo
+        return  # foi de alguém vinculado ou do time inimigo
     if any(v.get("puuid") == pior["puuid"] for v in store.de("vinculos", g).values()):
         return
-    jogo = str(info.get("gameId"))
+    jogo = str(info.get("gameId")) + ("m" if tipo == "mvp" else "")
     no_jogo = set(partida_salva["jogadores"])
     candidatos = [u for u in store.de("vinculos", g) if u not in no_jogo]
     if not candidatos:
@@ -883,7 +891,7 @@ async def perguntar_ntp_smurf(g: str, canal, info: dict, notas: dict, partida_sa
     s = {"riot_id": f"{pior.get('riotIdGameName') or '?'}#{pior.get('riotIdTagline') or '?'}",
          "campeao": riot.nome_por_id_interno(pior["championName"]), "kda": f"{k}/{d}/{a}",
          "nota": notas[pior["puuid"]]["nota"], "ts": time.time(), "fim": time.time() + VOTACAO_NTP_S,
-         "votos": {}, "dono": None, "encerrado": False, "canal": canal.id, "msg": None}
+         "votos": {}, "dono": None, "encerrado": False, "canal": canal.id, "msg": None, "tipo": tipo}
     store.de("ntp_smurf", g)[jogo] = s
     view = discord.ui.View(timeout=None)
     view.add_item(EscolhaNtpSmurf(g, jogo, candidatos))
@@ -891,7 +899,7 @@ async def perguntar_ntp_smurf(g: str, canal, info: dict, notas: dict, partida_sa
         msg = await canal.send(texto_ntp_smurf(g, s), view=view, allowed_mentions=SEM_MENCAO)
         s["msg"] = msg.id
     except discord.HTTPException as e:
-        log.warning("Não consegui perguntar o NTP da smurf: %s", e)
+        log.warning("Não consegui perguntar o %s da smurf: %s", tipo, e)
         s["encerrado"] = True
     store.salvar()
 
@@ -905,7 +913,9 @@ async def encerrar_votacoes_ntp(agora: float):
             if contagem:
                 maior = max(contagem.values())
                 s["dono"] = random.choice([u for u, n in contagem.items() if n == maior])  # empate: sorteio
-                s["conquistas"] = conq.ntp_extra(g, s["dono"], time.time())
+                if s.get("tipo") == "mvp":
+                    store.carteira(g, s["dono"])["saldo"] += 100  # mesmo bônus do MVP no pós-jogo
+                s["conquistas"] = conq.extra(g, s["dono"], s.get("tipo", "ntp"), time.time())
             s["encerrado"] = True
             store.salvar()
             canal = bot.get_channel(s.get("canal") or 0)
@@ -918,7 +928,7 @@ async def encerrar_votacoes_ntp(agora: float):
 
 
 class EscolhaNtpSmurf(discord.ui.DynamicItem[discord.ui.Select],
-                      template=r"ntpsmurf:(?P<g>\d+):(?P<jogo>\d+)"):
+                      template=r"ntpsmurf:(?P<g>\d+):(?P<jogo>\d+m?)"):
     def __init__(self, g, jogo, candidatos: list[str] | None = None):
         vinc = store.de("vinculos", g)
         opcoes = [discord.SelectOption(label=vinc[u].get("riot_id", u)[:100], value=u)
@@ -1232,10 +1242,11 @@ async def cmd_mvp(interaction: discord.Interaction):
         jogos[e["user"]] += 1
         mvps[e["user"]] += 1 if e.get("mvp") else 0
         ntps[e["user"]] += 1 if e.get("ntp") else 0
-    smurfs = [x for x in store.de("ntp_smurf", g).values() if x.get("dono") and x["ts"] >= limite]
-    for x in smurfs:  # NTP feito numa smurf e atribuído à main
-        jogos[x["dono"]] += 1
-        ntps[x["dono"]] += 1
+    smurfs = {j: x for j, x in store.de("ntp_smurf", g).items() if x.get("dono") and x["ts"] >= limite}
+    for dono, jogo in {(x["dono"], j.rstrip("m")) for j, x in smurfs.items()}:  # partida jogada na smurf
+        jogos[dono] += 1
+    for x in smurfs.values():  # MVP/NTP feito numa smurf e atribuído à main
+        (mvps if x.get("tipo") == "mvp" else ntps)[x["dono"]] += 1
     if not hist and not smurfs:
         await interaction.response.send_message(
             "Ainda não tenho partidas de Flex registradas nesta semana. As partidas são registradas quando "
@@ -1254,7 +1265,7 @@ async def cmd_mvp(interaction: discord.Interaction):
     embed = discord.Embed(title="🏆 MVP e 🤡 NTP da semana (Flex)", color=CORES["ouro"])
     embed.add_field(name="🏆 MVP (melhor nota do time que venceu)", value=tabela(mvps)[:1024], inline=False)
     embed.add_field(name="🤡 NTP (pior nota da partida)", value=tabela(ntps)[:1024], inline=False)
-    embed.set_footer(text=f"Ranqueada Flex · últimos 7 dias · {plural(len(hist), 'partida')} · NTP em smurf conta para a main escolhida")
+    embed.set_footer(text=f"Ranqueada Flex · últimos 7 dias · {plural(len(hist), 'partida')} · MVP/NTP em smurf conta para a main votada")
     await interaction.response.send_message(embed=embed, allowed_mentions=SEM_MENCAO)
 
 

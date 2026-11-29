@@ -93,11 +93,12 @@ class Conquistas:
             novas = _aplicar(dados[str(u)], entrada)
         return [self.texto(cid) for cid in novas]
 
-    def ntp_extra(self, g, u, ts: float) -> list[str]:
-        """NTP feito numa smurf e atribuído à main."""
+    def extra(self, g, u, tipo: str, ts: float) -> list[str]:
+        """MVP ou NTP feito numa smurf e atribuído à main por votação."""
         c = self.jogador(g, u)
-        c["ntps"] += 1
-        return [self.texto(cid) for cid in (_ganhar(c, "ntp10", ts) if c["ntps"] >= 10 else [])]
+        campo, cid = ("mvps", "mvp10") if tipo == "mvp" else ("ntps", "ntp10")
+        c[campo] += 1
+        return [self.texto(cid) for cid in (_ganhar(c, cid, ts) if c[campo] >= 10 else [])]
 
     @staticmethod
     def texto(cid: str) -> str:
