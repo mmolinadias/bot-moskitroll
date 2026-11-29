@@ -1,5 +1,16 @@
 """Cálculos e textos: elo, notas de desempenho, MVP, odds das apostas."""
 
+import unicodedata
+
+# Quem está nesta lista é sempre o NTP quando joga (nome#tag; maiúsculas, acentos e espaços não importam)
+NTP_FIXO = {"mestremosquitao#mva"}
+
+
+def _id_simples(p: dict) -> str:
+    texto = f"{p.get('riotIdGameName') or ''}#{p.get('riotIdTagline') or ''}"
+    texto = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode()
+    return texto.lower().replace(" ", "")
+
 TIERS = ["IRON", "BRONZE", "SILVER", "GOLD", "PLATINUM", "EMERALD",
          "DIAMOND", "MASTER", "GRANDMASTER", "CHALLENGER"]
 TIER_PT = {
@@ -189,7 +200,7 @@ def calcular_notas(info: dict) -> dict[str, dict]:
     nos aliados e controle de grupo). Cada rota tem pesos próprios (PESOS_ROTA) e é comparada
     com a posição normal dela em cada quesito (ESPERADO), para não favorecer nenhuma função.
     MVP = maior nota do time vencedor; ACE = maior nota do time perdedor;
-    NTP = menor nota da partida (o inverso do MVP).
+    NTP = menor nota da partida (o inverso do MVP), ou quem estiver em NTP_FIXO se estiver na partida.
     """
     ps = info.get("participants", [])
     if not ps:
@@ -211,13 +222,15 @@ def calcular_notas(info: dict) -> dict[str, dict]:
         nota = 2 + 7.5 * base + (0.5 if p.get("win") else 0)
         notas[p["puuid"]] = {"nota": round(max(0, min(10, nota)), 1), "mvp": False, "ace": False, "ntp": False}
 
-    vencedores = [p for p in ps if p.get("win")]
-    perdedores = [p for p in ps if not p.get("win")]
+    fixo = next((p for p in ps if _id_simples(p) in NTP_FIXO), None)
+    vencedores = [p for p in ps if p.get("win") and p is not fixo]  # o NTP fixo nunca é MVP nem ACE
+    perdedores = [p for p in ps if not p.get("win") and p is not fixo]
     if vencedores:
         notas[max(vencedores, key=lambda p: notas[p["puuid"]]["nota"])["puuid"]]["mvp"] = True
     if perdedores:
         notas[max(perdedores, key=lambda p: notas[p["puuid"]]["nota"])["puuid"]]["ace"] = True
-    notas[min(ps, key=lambda p: notas[p["puuid"]]["nota"])["puuid"]]["ntp"] = True
+    ntp = fixo or min(ps, key=lambda p: notas[p["puuid"]]["nota"])
+    notas[ntp["puuid"]]["ntp"] = True
     return notas
 
 
