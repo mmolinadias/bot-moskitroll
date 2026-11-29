@@ -1,6 +1,8 @@
 """Conquistas permanentes: contadores por jogador guardados no dados.json (o histórico só guarda 35 dias)."""
 import time
 
+from analise import FILAS_MVP
+
 # id: (emoji, nome, descrição)
 CONQUISTAS = {
     "primeira":   ("🎉", "Primeira de muitas", "Ganhar a primeira partida registrada"),
@@ -12,8 +14,8 @@ CONQUISTAS = {
     "seqd10":     ("⛏️", "Escavando o pré-sal", "Perder 10 seguidas"),
     "penta":      ("🖐️", "PENTAKILL", "Fazer um pentakill"),
     "penta3":     ("💎", "Colecionador de pentas", "Fazer 3 pentakills"),
-    "mvp10":      ("🏆", "Carregador de piano", "Ser MVP 10 vezes na Flex"),
-    "ntp10":      ("⚓", "Âncora", "Ser NTP 10 vezes na Flex"),
+    "mvp10":      ("🏆", "Carregador de piano", "Ser MVP 10 vezes na Flex ou no 5s"),
+    "ntp10":      ("⚓", "Âncora", "Ser NTP 10 vezes na Flex ou no 5s"),
     "nota95":     ("🎓", "Aula de LoL", "Tirar nota 9,5 ou mais"),
     "abates20":   ("🗡️", "Massacre", "Fazer 20 abates numa partida"),
     "mortes15":   ("🍗", "Alimentador oficial", "Morrer 15 vezes numa partida"),
@@ -48,9 +50,9 @@ def _aplicar(c: dict, e: dict) -> list[str]:
         c["seq"] = c["seq"] - 1 if c["seq"] < 0 else -1
     if e.get("penta"):
         c["pentas"] += 1
-    if e.get("mvp") and e.get("fila") == 440:
+    if e.get("mvp") and e.get("fila") in FILAS_MVP:
         c["mvps"] += 1
-    if e.get("ntp") and e.get("fila") == 440:
+    if e.get("ntp") and e.get("fila") in FILAS_MVP:
         c["ntps"] += 1
     if e.get("campeao") and e["campeao"] not in c["campeoes"]:
         c["campeoes"].append(e["campeao"])

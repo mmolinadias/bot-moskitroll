@@ -16,7 +16,7 @@ from discord.ext import tasks
 from discord.utils import escape_markdown
 
 import config
-from analise import (FILA_PARA_TIPO, FILAS_RANK, TIMES_PT, calcular_notas, calcular_odds,
+from analise import (FILA_PARA_TIPO, FILAS_MVP, FILAS_RANK, TIMES_PT, calcular_notas, calcular_odds,
                      compacto, kda, melhor_fila, nome_fila, numero, pontuacao_elo, texto_elo,
                      texto_pontuacao, texto_variacao, tier_curto, winrate)
 from conquistas import CONQUISTAS, Conquistas
@@ -775,10 +775,10 @@ async def postar_resumo(g: str, canal, partida_salva: dict, partida: dict, depoi
             res = "✅ Vitória" if eu.get("win") else "❌ Derrota"
         resultados.append(eu.get("win"))
         nota = notas.get(eu["puuid"], {})
-        if fila != 440:  # MVP (selo, bônus e contador) só vale na Ranqueada Flex
+        if fila not in FILAS_MVP:  # MVP (selo, bônus e contador) só vale na Flex e no Ranked 5s
             nota = {**nota, "mvp": False}
         selo = " 🏆 **MVP**" if nota.get("mvp") else (" 🎖️ **ACE**" if nota.get("ace") else "")
-        if nota.get("ntp") and fila == 440:
+        if nota.get("ntp") and fila in FILAS_MVP:
             selo += " 🤡 **NTP**"
         cs = eu.get("totalMinionsKilled", 0) + eu.get("neutralMinionsKilled", 0)
         dano = eu.get("totalDamageDealtToChampions", 0)
@@ -843,7 +843,7 @@ async def postar_resumo(g: str, canal, partida_salva: dict, partida: dict, depoi
         await canal.send(embed=embed, allowed_mentions=SEM_MENCAO)
     except discord.HTTPException as e:
         log.warning("Não consegui postar resumo: %s", e)
-    if fila == 440 and not remake:
+    if fila in FILAS_MVP and not remake:
         await perguntar_ntp_smurf(g, canal, info, notas, partida_salva)
 
 
@@ -1230,13 +1230,13 @@ async def cmd_conquistas(interaction: discord.Interaction, amigo: str | None = N
     await interaction.response.send_message(embed=embed, allowed_mentions=SEM_MENCAO)
 
 
-@bot.tree.command(name="mvp", description="Quantas vezes cada um foi MVP e NTP na Flex nos últimos 7 dias")
+@bot.tree.command(name="mvp", description="Quantas vezes cada um foi MVP e NTP na Flex e no 5s nos últimos 7 dias")
 @app_commands.guild_only()
 async def cmd_mvp(interaction: discord.Interaction):
     g = str(interaction.guild.id)
     limite = time.time() - 7 * 86400
     hist = [e for e in store.historico(g)
-            if e["ts"] >= limite and not e.get("remake") and e.get("fila") == 440]  # só Ranqueada Flex
+            if e["ts"] >= limite and not e.get("remake") and e.get("fila") in FILAS_MVP]  # só Flex e Ranked 5s
     mvps, ntps, jogos = defaultdict(int), defaultdict(int), defaultdict(int)
     for e in hist:
         jogos[e["user"]] += 1
@@ -1249,7 +1249,7 @@ async def cmd_mvp(interaction: discord.Interaction):
         (mvps if x.get("tipo") == "mvp" else ntps)[x["dono"]] += 1
     if not hist and not smurfs:
         await interaction.response.send_message(
-            "Ainda não tenho partidas de Flex registradas nesta semana. As partidas são registradas quando "
+            "Ainda não tenho partidas de Flex ou Ranked 5s registradas nesta semana. As partidas são registradas quando "
             "os alertas estão ligados (`/config-alertas`).", ephemeral=True)
         return
     medalhas = ["🥇", "🥈", "🥉"]
@@ -1262,10 +1262,10 @@ async def cmd_mvp(interaction: discord.Interaction):
                          f"**{contagem[u]}x** em {plural(jogos[u], 'partida')}"
                          for i, u in enumerate(lista[:10]))
 
-    embed = discord.Embed(title="🏆 MVP e 🤡 NTP da semana (Flex)", color=CORES["ouro"])
+    embed = discord.Embed(title="🏆 MVP e 🤡 NTP da semana (Flex e 5s)", color=CORES["ouro"])
     embed.add_field(name="🏆 MVP (melhor nota do time que venceu)", value=tabela(mvps)[:1024], inline=False)
     embed.add_field(name="🤡 NTP (pior nota da partida)", value=tabela(ntps)[:1024], inline=False)
-    embed.set_footer(text=f"Ranqueada Flex · últimos 7 dias · {plural(len(hist), 'partida')} · MVP/NTP em smurf conta para a main votada")
+    embed.set_footer(text=f"Flex e Ranked 5s · últimos 7 dias · {plural(len(hist), 'partida')} · MVP/NTP em smurf conta para a main votada")
     await interaction.response.send_message(embed=embed, allowed_mentions=SEM_MENCAO)
 
 
@@ -2296,7 +2296,7 @@ async def cmd_ajuda(interaction: discord.Interaction):
         "`/ranking` — ranking de elo (Solo/Duo e Flex)\n"
         "`/semana` — resumo dos últimos 7 dias\n"
         "`/conquistas` — suas conquistas (também aparecem no `/perfil`)\n"
-        "`/mvp` — quantas vezes cada um foi MVP e NTP na Flex da semana\n"
+        "`/mvp` — quantas vezes cada um foi MVP e NTP na Flex e no 5s da semana\n"
         "`/duplas` — quem ganha mais jogando junto\n"
         "`/config-alertas #canal` — avisos, resumos e apostas (admin)"))
     embed.add_field(name="💰 Apostas (moedas fictícias)", inline=False, value=(
