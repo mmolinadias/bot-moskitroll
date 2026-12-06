@@ -25,11 +25,12 @@ DIV_NOMES = ["IV", "III", "II", "I"]
 SEM_DIVISAO = ("MASTER", "GRANDMASTER", "CHALLENGER")
 FILAS_RANK = {"RANKED_SOLO_5x5": "Solo/Duo", "RANKED_FLEX_SR": "Flex"}
 FILA_PARA_TIPO = {420: "RANKED_SOLO_5x5", 440: "RANKED_FLEX_SR"}
+FILAS_ARAM = {450, 720, 2400}  # ARAM, Clash ARAM e ARAM: Caos; o bot ignora essas partidas (sem alerta nem histórico)
 FILAS_MVP = {440, 710}  # filas onde MVP/NTP valem (selo, moedas, /mvp e conquistas): Flex e Ranked 5s
 FILAS = {
     400: "Normal (Escolha)", 420: "Ranqueada Solo/Duo", 430: "Normal (Às cegas)",
     440: "Ranqueada Flex", 450: "ARAM", 480: "Partida Rápida", 490: "Partida Rápida",
-    700: "Clash", 710: "Ranked 5s", 720: "Clash ARAM", 900: "URF", 1700: "Arena", 1900: "URF",
+    700: "Clash", 710: "Ranked 5s", 720: "Clash ARAM", 2400: "ARAM: Caos", 900: "URF", 1700: "Arena", 1900: "URF",
     0: "Personalizada",
 }
 ROTAS_PT = {"TOP": "Topo", "JUNGLE": "Selva", "MIDDLE": "Meio",

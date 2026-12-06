@@ -16,7 +16,7 @@ from discord.ext import tasks
 from discord.utils import escape_markdown
 
 import config
-from analise import (FILA_PARA_TIPO, FILAS_MVP, FILAS_RANK, TIMES_PT, calcular_notas, calcular_odds,
+from analise import (FILA_PARA_TIPO, FILAS_ARAM, FILAS_MVP, FILAS_RANK, TIMES_PT, calcular_notas, calcular_odds,
                      compacto, kda, melhor_fila, nome_fila, numero, pontuacao_elo, texto_elo,
                      texto_pontuacao, texto_variacao, tier_curto, winrate)
 from conquistas import CONQUISTAS, Conquistas
@@ -206,15 +206,22 @@ async def cmd_historico(interaction: discord.Interaction, jogador: str | None = 
                         quantidade: app_commands.Range[int, 1, 10] = 5):
     await interaction.response.defer()
     conta = await resolver_jogador(jogador, interaction)
-    ids = await riot.ids_partidas(conta["puuid"], quantidade)
+    ids = await riot.ids_partidas(conta["puuid"], 20)  # busca a mais para completar a quantidade sem as ARAMs
     if not ids:
         await interaction.followup.send("Nenhuma partida encontrada para esse jogador.")
         return
-    partidas = await asyncio.gather(*(riot.partida(i) for i in ids), return_exceptions=True)
+    partidas, pos = [], 0
+    while len(partidas) < quantidade and pos < len(ids):
+        lote = ids[pos:pos + quantidade - len(partidas)]
+        pos += len(lote)
+        for p in await asyncio.gather(*(riot.partida(i) for i in lote), return_exceptions=True):
+            if isinstance(p, Exception):
+                continue
+            if p["info"].get("queueId") in FILAS_ARAM or p["info"].get("gameMode") == "ARAM":
+                continue  # ARAM não aparece no histórico
+            partidas.append(p)
     linhas, vitorias, derrotas = [], 0, 0
     for p in partidas:
-        if isinstance(p, Exception):
-            continue
         info = p["info"]
         eu = next((x for x in info["participants"] if x["puuid"] == conta["puuid"]), None)
         if not eu:
@@ -1092,6 +1099,8 @@ async def verificar_servidor(g: str, canal_id: int):
             log.warning("Erro ao checar %s: %s", v["riot_id"], e)
             continue
         checados.add(u)
+        if jogo and (jogo.get("gameQueueConfigId") in FILAS_ARAM or jogo.get("gameMode") == "ARAM"):
+            jogo = None  # ARAM não aparece: sem alerta, apostas, resumo nem histórico
         if jogo:
             gid = str(jogo["gameId"])
             ativos[gid] = jogo

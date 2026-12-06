@@ -44,7 +44,8 @@ O usuário é iniciante em programação: explique passos de terminal de forma s
 `/semana`, `/mvp` (contagem de MVP e NTP só das filas `FILAS_MVP` (Flex 440 e Ranked 5s 710), dos últimos 7 dias; MVP e NTP de smurf (conta não vinculada do time de alguém vinculado) geram uma votação cada (chave `jogo` para NTP e `jogo`+`m` para MVP, campo `tipo`; MVP votado dá +100 moedas) de 1 min (`EscolhaNtpSmurf`, cada um vota/troca o voto; `encerrar_votacoes_ntp` no `loop_eventos` de 5 s dá o NTP à maioria, empate = sorteio); fica em `ntp_smurf` e soma no `/mvp`; selo NTP e MVP (selo, +100 moedas e contador) só nas `FILAS_MVP`; mestre mosquitao#mva (`NTP_FIXO`) com nota ≤ 6 (`NTP_FIXO_NOTA`) vira o NTP e perde MVP/ACE, acima disso fica normal; ACE vale em todas; histórico grava `ntp`), `/duplas`, `/duelo`, `/tierlist`, `/counter`, `/comparar`, `/carteira`, `/diario`, `/doar`, `/evento` (admin: moedas + minutos; `eventos` no dados.json, `loop_eventos` de 15 s sorteia 1 ganhador), `/sorteio`, `/top-moedas`, `/loja`, `/comprar`, `/bloquear-apelido`, `/config-loja`, `/config-alertas`, `/desativar-alertas`, `/ajuda`.
 
 ## Fluxo dos alertas (`loop_partidas`, a cada `INTERVALO_ALERTA_MIN`)
-1. Para cada servidor com canal de alertas, checa o Spectator-V5 de cada membro vinculado.
+1. Para cada servidor com canal de alertas, checa o Spectator-V5 de cada membro vinculado. Partidas de ARAM
+   (`FILAS_ARAM`: 450, 720, 2400, ou `gameMode` ARAM) são ignoradas: sem alerta, apostas, resumo nem histórico; o `/historico` também pula ARAM (busca até 20 ids para completar).
 2. Partida nova → salva elo de antes, posta raio-X + botões de aposta (Azul/Vermelho, abertas por
    `TEMPO_APOSTAS_MIN`). Amigos na mesma partida viram um único aviso.
 3. Fim da partida: o `loop_resultados` (a cada 30 s) pergunta direto ao Match-V5 por `BR1_{gameId}` das
